@@ -108,19 +108,34 @@ function absoluteName(row: ContextNode) {
   });
 }
 
-function formatHit(row: ContextNode, byId: Map<string, Document>) {
+function closedTask(row: ContextNode) {
+  return /\btask\b/i.test(row.tags) && /^(done|cancelled|dropped)$/i.test(row.status ?? "");
+}
+
+function card(row: ContextNode, byId: Map<string, Document>, expand = false) {
+  const basic = { nodeId: row.id, name: shorten(absoluteName(row), 190) };
+  if (sensitive(row)) return basic;
   const path = row.breadcrumb.replace(/\b(?:Today|Yesterday|Tomorrow),\s*/gi, "")
     .split(/\s*>\s*/).slice(-2).join(" > ");
-  const basic = { nodeId: row.id, name: shorten(absoluteName(row), 190) };
-  const child = row.childrenPreview?.map(id => byId.get(id)?.row)
-    .find(c => c && !sensitive(c) && c.tags && !/^(done|cancelled|dropped)$/i.test(c.status ?? ""));
-  return "- " + JSON.stringify(sensitive(row) ? basic : {
+  const children = [];
+  for (const id of row.childrenPreview ?? []) {
+    const child = byId.get(id)?.row;
+    if (!child || child.parentId !== row.id || sensitive(child) || (!expand && !child.tags)
+      || /^(done|cancelled|dropped)$/i.test(child.status ?? "")) continue;
+    children.push({ nodeId: child.id, name: shorten(absoluteName(child), 72) });
+    if (children.length >= (expand ? 5 : 1)) break;
+  }
+  return {
     ...basic,
     tags: shorten(row.tags, 48) || undefined, path: shorten(path, 90) || undefined,
     status: row.status || undefined,
     mentioned: row.mentionedAt ? new Date(row.mentionedAt).toLocaleDateString("sv-SE") : undefined,
-    child: child ? { nodeId: child.id, name: shorten(child.name, 72) } : undefined,
-  });
+    ...(expand ? { children } : { child: children[0] }),
+  };
+}
+
+function formatHit(row: ContextNode, byId: Map<string, Document>) {
+  return "- " + JSON.stringify(card(row, byId));
 }
 
 type Document = ReturnType<typeof prepare>;
@@ -128,6 +143,12 @@ type Hit = ContextNode & { score: number };
 
 function parseQuery(text: string) {
   const tokens = tokenize(queryText(text));
+  // A leading assistant name usually addresses the bot. Preserve direct lookups.
+  if (tokens[0]?.key === "hey" && tokens[1]?.key === "jarvis") tokens.shift();
+  if (tokens[0]?.key === "jarvis" && tokens.length > 1 &&
+    !/^(la|phu|hoat|setup|bot|config|settings|rules)$/.test(tokens[1].key)) {
+    tokens.splice(0, tokens[1].key === "oi" ? 2 : 1);
+  }
   const positions = new Map<string, number[]>();
   tokens.forEach(({ key }, i) => {
     const list = positions.get(key) ?? [];
@@ -151,11 +172,30 @@ function parseQuery(text: string) {
     });
   }
   const terms = [...new Set(tokens.filter(significant).map(t => t.key))];
-  return { tokens, positions, phrase, terms };
+  const currentIssue = tokens.length <= 40 &&
+    /\b(?:lam gi voi|xu ly|sua|fix) .+ nay$|\b(?:handle|fix|debug) this .+$/.test(tokens.map(t => t.key).join(" "));
+  return { tokens, positions, phrase, terms, currentIssue };
+}
+
+function personalPriorities(tokens: Token[]) {
+  if (tokens.length > 20) return false;
+  const intent = tokens.map(t => t.key).join(" ")
+    .replace(/^cho (?:t|tao|minh|toi) hoi /, "")
+    .replace(/ (?:nhe|nha|m|di)$/, "");
+  if (/^(?:what are |show |list )?my (?:highest priority|top|pending|open) tasks(?: today| this week)?$/.test(intent)) return true;
+  if (!/\b(?:t|tao|minh|toi)\b/.test(intent)) return false;
+  const subject = intent.replace(/^(?:hom nay|nay|tuan nay|tuan vua roi|tuan qua) /, "")
+    .replace(/^(tao|minh|toi)\b/, "t").replace(/\b(cua|nhac) (tao|minh|toi)\b/, "$1 t");
+  return /^(?:progress|tien do)(?: chung)? cua t(?: tuan nay| hom nay)?(?: dang)?(?: toi dau| den dau| the nao)?(?: roi)?$/.test(subject)
+    || /^(?:tong quan|tien do) (?:cong )?(?:viec|task) cua t(?: hom nay| tuan nay)?(?: sao roi| the nao| toi dau roi)?$/.test(subject)
+    || /^t (?:(?:nen |can |phai )?lam gi|co gi|con gi chua lam|lam duoc gi(?: roi)?|can lam (?:may )?viec uu tien nao truoc)(?: hom nay| tuan nay)?$/.test(subject)
+    || /^nhac t (?:viec|task) (?:quan trong nhat|uu tien|can lam)$/.test(subject)
+    || /^(?:t (?:co )?)?(?:viec|task) (?:nao |gi )?(?:cua t )?(?:dang treo|uu tien|can lam)(?: nao| gi| truoc| hom nay)?$/.test(subject);
 }
 
 function rank(doc: Document, query: ReturnType<typeof parseQuery>, now: number, idf: (key: string) => number) {
   const { row, title, person, archived, anchor, log } = doc;
+  if (closedTask(row)) return 0;
   if (query.tokens.length > 120 && !anchor && !row.aliases && !row.linked) return 0;
   if (/\b(gatekeeper|agents\.md|bb · tin|cron)\b/i.test(row.name)
     && !["bb", "gatekeeper", "cron", "companion"].some(key => query.positions.has(key))) return 0;
@@ -175,7 +215,8 @@ function rank(doc: Document, query: ReturnType<typeof parseQuery>, now: number, 
     && query.phrase(doc.head);
   const useful = title.filter(significant);
   if (row.source === "mirror" && !person) {
-    if (!useful.length || /^(mục tiêu|nguồn|ví dụ|ghi chú|kết luận|tóm tắt)\W*$/i.test(row.name)) return 0;
+    if (query.currentIssue && !anchor && !alias && /\bresources?\b/i.test(row.breadcrumb)) return 0;
+    if (!useful.length || /^(mục tiêu|nguồn|ví dụ|ghi chú|kết luận|tóm tắt|tổng quan)\W*$/i.test(row.name)) return 0;
     if (title.length === 1 && !/\b(project|study)\b/i.test(row.tags)
       && (query.tokens.length > 10 || idf(title[0].key) < 4 || !row.linked || title[0].key.length < 4)) return 0;
     if (!anchor && title.length > 1 && (useful.length < 2 || query.tokens.length > 50)
@@ -266,22 +307,31 @@ export function buildContextIndex(rows: readonly ContextNode[], mirror: readonly
       const score = ids.has(doc.row.id) ? 100 : rank(doc, query, now, idf);
       if (score >= 6) ranked.push({ ...doc.row, score });
     }
-    if (!ranked.length && query.tokens.length <= 20) {
-      const intent = query.tokens.map(t => t.key).join(" ");
-      if (/^(?:what are |show |list )?my (?:highest priority|top|pending|open) tasks\b|^(?:hom nay |t )?(?:viec|task) (?:nao |gi )?(?:cua t )?(?:dang treo|uu tien|can lam)\b/.test(intent)) {
-        if (dashboard) ranked.push({ ...dashboard.row, score: 10 });
-        const today = days.find(doc => doc.row.name === new Date(now).toLocaleDateString("sv-SE"));
-        if (today) ranked.push({ ...today.row, score: 9 });
-      }
+    if (!ranked.length && personalPriorities(query.tokens)) {
+      if (dashboard) ranked.push({ ...dashboard.row, score: 10 });
+      const today = days.find(doc => doc.row.name === new Date(now).toLocaleDateString("sv-SE"));
+      if (today) ranked.push({ ...today.row, score: 9 });
     }
     ranked.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
     const hits: Hit[] = [];
     const seen = new Set<string>();
     const people = ranked.filter(hit => /\bperson\b/i.test(hit.tags));
     const hasAnchor = ranked.some(hit => byId.get(hit.id)?.anchor);
+    const covered = new Set<string>();
+    for (const hit of ranked) {
+      const doc = byId.get(hit.id)!;
+      for (const label of [doc.title, ...doc.aliases]) {
+        if (label.length > 1 && query.phrase(label)) {
+          for (const word of label) covered.add(word.key);
+        }
+      }
+    }
     let instructions = "";
     for (const hit of ranked) {
       if (hit.score < ranked[0].score * 0.45) break;
+      const doc = byId.get(hit.id)!;
+      if (!ids.has(hit.id) && doc.title.length === 1 && covered.has(doc.title[0].key)
+        && !significant(doc.title[0]) && !doc.aliases.some(a => a.length > 1 && query.phrase(a))) continue;
       if (hasAnchor && hit.source === "mirror" && !hit.tags && !ids.has(hit.id) &&
         byId.get(hit.id)?.title.length === 1) continue;
       if (/\barea\b/i.test(hit.tags) && hit.score < ranked[0].score * 0.6) continue;
@@ -300,11 +350,11 @@ export function buildContextIndex(rows: readonly ContextNode[], mirror: readonly
   };
   function restore(ids: string[]) {
     const docs = ids.map(id => byId.get(id));
-    if (!docs.length || docs.some(doc => !doc)) return "";
+    if (!docs.length || docs.some(doc => !doc || closedTask(doc.row))) return "";
     const block = [header, ...docs.map(doc => formatHit(doc!.row, byId))].join("\n");
     return block.length <= CONTEXT_LIMIT ? block : "";
   }
-  return Object.assign(retrieve, { restore });
+  return Object.assign(retrieve, { restore, cards: (hits: Hit[]) => hits.map(hit => card(hit, byId, true)) });
 }
 
 export function retrieveContext(text: string, rows: readonly ContextNode[], now = Date.now()) {
