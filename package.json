@@ -2,6 +2,10 @@
   "name": "bb-plugin-tana-bridge",
   "version": "0.1.0",
   "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
   "keywords": [
     "bb-plugin"
   ],
@@ -11,7 +15,7 @@
   },
   "bb": {
     "name": "Tana Bridge",
-    "description": "Bidirectional Tana Outliner bridge: Hot-Node Index, @Tana mentions, Turn-1 context injection, Save to Tana & archive, and zero-token Companion Gatekeeper.",
+    "description": "Bidirectional Tana Outliner bridge: Hot-Node Index, @Tana mentions, automatic local context, Save to Tana & archive, and zero-token Companion Gatekeeper.",
     "branding": {
       "icon": "BookOpen"
     },

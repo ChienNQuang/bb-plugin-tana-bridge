@@ -6,7 +6,7 @@
 - **Voice & rooms (#3):** **`bots-sidebar`** separates threads by role/responsibility (Companion, Study Coach 21h, etc.). Voice learns directly from `bb memory` (`conversation-register-may-tao` v3 + `daily-note-voice`): `m/t`, short Viet-Eng chat style, no rigid formula, no cringe banter.
 - **Write-back (#4):** Companion has full write autonomy on Tana (Work log, Daily note, `#Task`, `tana-organize`), never calls `trash_node`, maximizes `[[Title^nodeId]]` via a **continuously refreshed Hot-Node Index** in SQLite + live `search_nodes`, and reports a 1-line link summary after writes.
 - **Cross-thread sync (#5):**
-  - **Inbound (Tana → new BB thread):** `tana-bridge` pre-fetches top 3 Tana notes on Turn 1 (`message.dispatch` → `configure`), provides `@Tana` composer mentions (`bb.ui.registerMentionProvider`), and adds a **"Save to Tana & archive"** button in every thread header.
+  - **Inbound (Tana → BB)** selects up to three local notes (`message.dispatch` → `configure`), provides `@Tana` composer mentions and adds a **Save to Tana & archive** button in every thread header.
   - **Outbound (BB threads → Companion & Tana `Work log`):** `tana-bridge` tracks `thread.idle` / `thread.archived` events in SQLite (idempotent watermark per thread) so Companion knows what finished and logs it to `Work log` on Tana.
 
 # Background
@@ -72,17 +72,19 @@ flowchart TD
 ## SQLite schema (`bb.storage.database()` inside `tana-bridge`)
 
 - `hot_nodes(id TEXT PRIMARY KEY, name TEXT, aliases TEXT, tags TEXT, breadcrumb TEXT, doc_type TEXT, updated_at INTEGER, source TEXT)`
-  - Refreshed every 30 min by scanning active `#Project`, open `#Task`, recently edited nodes (`edited: { last: 7 }`), and top-level PARA nodes via `bb mcp-gateway call tana_local__search_nodes`.
-  - Updated immediately whenever `@Tana` search, Turn-1 pre-fetch, or CLI/tool `tana_index_upsert` returns nodes.
+  - Every 30 minutes the plugin scans the selected workspace for recent edits and selected tags, including Project, Task and Decision.
+  - Mentions and manual upserts also update this table. Automatic suggestions skip rows sourced only from mention searches or historical turn prefetches. The timestamp records ingestion time.
 - `thread_sync(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, last_synced_at INTEGER, last_status TEXT, tana_logged INTEGER)`
   - Populated by `bb.events.on("thread.idle")` and `bb.events.on("thread.archived")` (excluding the Companion thread itself and hidden threads).
   - Gatekeeper reads rows where `tana_logged = 0`, fetches `bb.sdk.threads.output({ threadId })`, includes compact summaries in the Companion wake-up payload, and marks synced once Companion logs them.
 - `followups(role TEXT PRIMARY KEY, thread_id TEXT, due_at INTEGER, prompt TEXT, created_at INTEGER)`
   - Keyed by `role`: scheduling a new follow-up with the same `role` replaces it; distinct roles run in parallel.
   - Checked every 1 min by a lightweight `bb.background.schedule` (still gated by meeting/sleep checks unless marked urgent).
-- `turn1_context_cache` (in-memory `Map<threadId, { summary: string, createdAt: number }>`)
-  - Populated by `bb.experimental_hooks.on("message.dispatch")` on `attempt === "start-turn"` (max 1.5s timeout; searches Hot-Node Index first, falls back to `tana_local__search_nodes`).
-  - Consumed synchronously by `bb.agents.configure` to append up to 3 relevant Tana notes (title, `nodeId`, short snippet) as read-only reference data on Turn 1.
+- `passive_mirror` stores one workspace snapshot. The refresh reads the workspace tree up to depth 8 and the last 14 days of Daily notes up to depth 6. It runs at minutes 10 and 40, with two concurrent reads and a 45-second timeout. A failed read leaves the prior snapshot in place.
+- `passive_context` stores ordered node IDs for up to 256 threads. The plugin rebuilds their display text from the local index on reload. Archiving or deleting a thread removes its selection.
+  - A visible start-turn scores local titles and aliases. Vietnamese text with accents matches the same accents. Unaccented queries can match accented words. Explicit names and IDs rank above weak partial matches.
+  - A new match replaces the old selection. If the IDs stay the same or the follow-up has no match, the in-memory block stays unchanged.
+  - `bb.agents.configure` supplies up to three quoted records within 1,200 characters. A running provider session can keep earlier instructions until BB rebuilds it.
 
 ## Gatekeeper rules (0-token script inside `tana-bridge`)
 
@@ -128,6 +130,6 @@ flowchart TD
   - `⌚` Decision from #1: test Screenpipe with `--disable-audio` and low FPS first; switch to Hybrid (lightweight app/URL/idle daemon + on-demand snapshot) if GPU/battery draw stays noticeable or sensitive browser tabs cannot be cleanly excluded.
 - **P1: `tana_local` availability when Tana desktop is closed**
   - Problem: `tana_local` listens on `127.0.0.1:8262` only while `Tana Outliner.app` is running.
-  - Mitigation: `tana-bridge` reads from cached SQLite `hot_nodes` gracefully when `tana_local` is unreachable, and degrades Turn-1 injection to a no-op instead of blocking message dispatch.
+  - The dispatch hook always uses the local index. It can return no suggestions even when Tana is available.
 - **P2: Multi-role bots beyond Companion + Study Coach**
   - `❓` Trigger: once Companion + Study Coach run smoothly for 1 week in `Bots Sidebar`, decide whether to split work-log / review / personal finance into separate bots or keep them inside Companion.

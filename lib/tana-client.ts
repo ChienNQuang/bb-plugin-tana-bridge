@@ -73,11 +73,11 @@ export function formatTags(tags?: Array<{ id?: string; name?: string }>): string
 export async function tanaSearchNodes(
   query: Record<string, unknown>,
   limit = 25,
-  options?: { timeoutMs?: number; signal?: AbortSignal },
+  options?: { timeoutMs?: number; signal?: AbortSignal; workspaceId?: string },
 ): Promise<TanaSearchNode[]> {
   const raw = await runBbMcpCall(
     "tana_local__search_nodes",
-    { query, limit },
+    { query, limit, workspaceIds: options?.workspaceId ? [options.workspaceId] : undefined },
     options,
   );
   const text = unwrapMcpText(raw).trim();
@@ -110,6 +110,15 @@ export async function tanaFirstWorkspaceId(
   if (!Array.isArray(parsed) || parsed.length === 0) return null;
   const first = parsed[0] as { id?: unknown };
   return typeof first?.id === "string" ? first.id : null;
+}
+
+export async function tanaCallMcpTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<string> {
+  const raw = await runBbMcpCall(toolName, args, options);
+  return unwrapMcpText(raw);
 }
 
 export async function tanaListTags(

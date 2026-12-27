@@ -9,6 +9,7 @@ import { z } from "zod";
 import {
   formatBreadcrumb,
   formatTags,
+  tanaCallMcpTool,
   tanaFirstWorkspaceId,
   tanaListTags,
   tanaReadNode,
@@ -23,6 +24,8 @@ import {
   isInSleepWindow,
   type ScreenpipeSnippet,
 } from "./lib/gatekeeper.js";
+import { buildContextIndex, type ContextNode } from "./lib/passive-context.js";
+import { crawlContext } from "./lib/context-mirror.js";
 
 const hotNodeSchema = z.object({
   id: z.string(),
@@ -35,6 +38,20 @@ const hotNodeSchema = z.object({
   source: z.string(),
 });
 export type HotNode = z.infer<typeof hotNodeSchema>;
+
+const mirrorNodeSchema = hotNodeSchema.omit({ updatedAt: true }).extend({
+  source: z.literal("mirror"),
+  parentId: z.string().optional(),
+  childrenPreview: z.array(z.string()).max(5),
+  status: z.string().max(32).optional(),
+  createdAt: z.number().optional(),
+  linked: z.number(),
+  mentionedAt: z.number().optional(),
+});
+const mirrorSchema = z.object({
+  rows: mirrorNodeSchema.array().max(10000),
+  blocked: z.array(z.string()),
+});
 
 const threadSyncSchema = z.object({
   threadId: z.string(),
@@ -107,35 +124,6 @@ export const rpcContract = defineRpcContract({
 
 const STATE_CHANGED = "tana-bridge-changed";
 
-const STOPWORDS = new Set([
-  "the", "and", "for", "with", "that", "this", "from", "have", "what", "when",
-  "where", "how", "can", "you", "your", "into", "about", "check", "coi", "cho",
-  "cua", "nay", "nhu", "lam", "viec", "mot", "cac", "nhung", "khi", "thi", "voi",
-  "nha", "nhe", "duoc", "khong", "chua", "roi", "dang", "hay", "hoac", "nhieu",
-]);
-
-function extractSearchTerms(text: string): string[] {
-  const cleaned = text
-    .replace(/[`*_~>#[\]()]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return [];
-  const words = cleaned
-    .split(/\s+/)
-    .map((w) => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
-    .filter((w) => w.length >= 3 && !STOPWORDS.has(w.toLowerCase()));
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  for (const w of words) {
-    const key = w.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(w);
-    if (unique.length >= 4) break;
-  }
-  return unique;
-}
-
 export default async function plugin(bb: BbPluginApi) {
   const settingsDef = bb.settings.define({
     companionThreadId: {
@@ -152,8 +140,20 @@ export default async function plugin(bb: BbPluginApi) {
     },
     turn1InjectEnabled: {
       type: "boolean",
-      label: "Auto-inject Tana context on Turn 1",
-      description: "Pre-fetch up to 3 matching Tana nodes on a new thread's first message.",
+      label: "Auto-inject Tana context",
+      description: "Select up to 3 matching local notes when a turn starts. BB applies them when it builds a provider session.",
+      default: true,
+    },
+    passiveExcludedNodeIds: {
+      type: "string",
+      label: "Exclude Tana nodes from automatic context",
+      description: "Comma-separated node IDs to omit from automatic suggestions and Companion samples.",
+      default: "",
+    },
+    passiveGraphEnabled: {
+      type: "boolean",
+      label: "Include local Tana graph context",
+      description: "Refresh a local index of titles, status and links in the background for automatic context.",
       default: true,
     },
     screenpipeUrl: {
@@ -182,6 +182,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const cfg = await settingsDef.get();
   const db = bb.storage.database();
+  const excluded = new Set(cfg.passiveExcludedNodeIds.split(/[,\s]+/).filter(Boolean));
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS hot_nodes (
@@ -193,6 +194,13 @@ export default async function plugin(bb: BbPluginApi) {
       doc_type TEXT NOT NULL DEFAULT '',
       updated_at INTEGER NOT NULL,
       source TEXT NOT NULL DEFAULT 'search'
+    );
+    CREATE TABLE IF NOT EXISTS passive_mirror (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      scope TEXT NOT NULL, workspace_id TEXT NOT NULL, updated_at INTEGER NOT NULL, body TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS passive_context (
+      thread_id TEXT PRIMARY KEY, scope TEXT NOT NULL, node_ids TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS thread_sync (
       thread_id TEXT PRIMARY KEY,
@@ -219,7 +227,94 @@ export default async function plugin(bb: BbPluginApi) {
     );
   `);
 
-  const turn1Cache = new Map<string, { instructions: string; createdAt: number }>();
+  const passiveCache = new Map<string, { instructions: string; ids: string }>();
+  let retrieve: ReturnType<typeof buildContextIndex> | undefined;
+  const disposeController = new AbortController();
+  const graphEnabled = cfg.turn1InjectEnabled && cfg.passiveGraphEnabled;
+  const scope = JSON.stringify([cfg.tanaWorkspaceId.trim(), ...[...excluded].sort()]);
+  const forget = db.prepare("DELETE FROM passive_context WHERE thread_id = ?");
+  function forgetContext(id: string) {
+    passiveCache.delete(id);
+    forget.run(id);
+  }
+  const rememberContext = db.transaction((id: string, ids: string) => {
+    db.prepare("INSERT OR REPLACE INTO passive_context(thread_id, scope, node_ids) VALUES (?,?,?)")
+      .run(id, scope, ids);
+    db.prepare("DELETE FROM passive_context WHERE rowid IN (SELECT rowid FROM passive_context ORDER BY rowid DESC LIMIT -1 OFFSET 256)").run();
+  });
+  let mirror: ContextNode[] = [];
+  let blockedIds = excluded;
+  let mirrorAt = 0;
+  function localIndex(graph: ContextNode[], blocked = blockedIds) {
+    const rows = db.prepare(`
+      SELECT id, name, aliases, tags, breadcrumb, doc_type AS docType, updated_at AS updatedAt, source
+      FROM hot_nodes WHERE source NOT IN ('mention-search', 'turn1-prefetch')
+      ORDER BY (aliases != '') DESC, updated_at DESC LIMIT 3000
+    `).all() as HotNode[];
+    return buildContextIndex(rows, graph, blocked);
+  }
+  function contextFor(text: string) {
+    retrieve ??= localIndex(mirror);
+    return retrieve(text);
+  }
+
+  if (graphEnabled) {
+    const saved = db.prepare("SELECT updated_at, body FROM passive_mirror WHERE scope = ?").get(scope) as
+      { updated_at: number; body: string } | undefined;
+    if (saved) {
+      try {
+        const cached = mirrorSchema.parse(JSON.parse(saved.body));
+        mirror = cached.rows;
+        blockedIds = new Set([...excluded, ...cached.blocked]);
+        mirrorAt = saved.updated_at;
+        retrieve = localIndex(mirror);
+      } catch {
+        bb.log.warn("Ignoring invalid passive graph snapshot");
+      }
+    }
+  }
+
+  if (cfg.turn1InjectEnabled) {
+    const saved = db.prepare("SELECT thread_id, node_ids FROM passive_context WHERE scope = ? ORDER BY rowid").all(scope) as
+      { thread_id: string; node_ids: string }[];
+    if (saved.length) retrieve ??= localIndex(mirror);
+    for (const row of saved) {
+      try {
+        const ids = z.string().array().max(3).parse(JSON.parse(row.node_ids));
+        const instructions = retrieve!.restore(ids);
+        if (instructions) passiveCache.set(row.thread_id, { instructions, ids: row.node_ids });
+      } catch {
+        bb.log.warn("Invalid passive context entry");
+      }
+    }
+  }
+
+  let syncing: Promise<number> | undefined;
+  function refreshGraph() {
+    if (!graphEnabled) return Promise.resolve(0);
+    syncing ??= (async () => {
+      const signal = AbortSignal.any([disposeController.signal, AbortSignal.timeout(45000)]);
+      const { rows, workspaceId, blocked } = await crawlContext(
+        (name, args) => tanaCallMcpTool("tana_local__" + name, args, { timeoutMs: 6000, signal }),
+        cfg.tanaWorkspaceId.trim(), excluded,
+      );
+      signal.throwIfAborted();
+      const nextBlocked = new Set(blocked);
+      const next = localIndex(rows, nextBlocked);
+      const stamp = Date.now();
+      db.prepare(`INSERT OR REPLACE INTO passive_mirror(singleton,scope,workspace_id,updated_at,body)
+        VALUES (1,?,?,?,?)`).run(scope, workspaceId, stamp, JSON.stringify({ rows, blocked }));
+      blockedIds = nextBlocked;
+      for (const [key, value] of passiveCache) {
+        if (blocked.some(id => value.instructions.includes(id))) forgetContext(key);
+      }
+      mirrorAt = stamp;
+      mirror = rows;
+      retrieve = next;
+      return rows.length;
+    })().finally(() => { syncing = undefined; });
+    return syncing;
+  }
 
   const stmtUpsertHotNode = db.prepare(`
     INSERT INTO hot_nodes (id, name, aliases, tags, breadcrumb, doc_type, updated_at, source)
@@ -231,7 +326,7 @@ export default async function plugin(bb: BbPluginApi) {
       breadcrumb = CASE WHEN excluded.breadcrumb != '' THEN excluded.breadcrumb ELSE hot_nodes.breadcrumb END,
       doc_type = CASE WHEN excluded.doc_type != '' THEN excluded.doc_type ELSE hot_nodes.doc_type END,
       updated_at = excluded.updated_at,
-      source = excluded.source
+      source = CASE WHEN excluded.source = 'mention-search' THEN hot_nodes.source ELSE excluded.source END
   `);
 
   function upsertNodes(nodes: TanaSearchNode[], source: string): number {
@@ -254,7 +349,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return count;
     });
-    return tx(nodes);
+    const count = tx(nodes);
+    if (count) retrieve = undefined;
+    return count;
   }
 
   function upsertManualNode(input: {
@@ -274,6 +371,7 @@ export default async function plugin(bb: BbPluginApi) {
       updatedAt: Date.now(),
       source: "agent-upsert",
     });
+    retrieve = undefined;
     bb.realtime.publish(STATE_CHANGED, { kind: "index" });
   }
 
@@ -328,30 +426,47 @@ export default async function plugin(bb: BbPluginApi) {
   }> {
     let upserted = 0;
     try {
-      // 1. Recently edited / created nodes (7 days)
+      const workspaceId = cfg.tanaWorkspaceId.trim() || await tanaFirstWorkspaceId({ timeoutMs: 4_000, signal });
+      if (!workspaceId) throw new Error("No Tana workspace available");
       const recent = await tanaSearchNodes({ edited: { last: 7 } }, 60, {
+        workspaceId,
         timeoutMs: 6_000,
         signal,
       });
+      if (signal?.aborted) {
+        return { upserted, total: 0, error: "aborted" };
+      }
       upserted += upsertNodes(recent, "refresh-recent");
 
       // 2. Discover key supertags (#Project, #Task, #Person, #Study) and index latest items
-      const workspaceId = cfg.tanaWorkspaceId || (await tanaFirstWorkspaceId({ timeoutMs: 4_000, signal }));
-      const tags = workspaceId ? await tanaListTags(workspaceId, { timeoutMs: 5_000, signal }) : [];
-      const wantedNames = new Set(["project", "task", "person", "people", "study", "area"]);
+      const tags = await tanaListTags(workspaceId, { timeoutMs: 5_000, signal });
+      if (signal?.aborted) {
+        return { upserted, total: 0, error: "aborted" };
+      }
+      const wantedNames = new Set(["project", "task", "person", "people", "study", "area", "decision"]);
       const matchedTags = tags.filter((t) => wantedNames.has(t.name.trim().toLowerCase()));
-      for (const tag of matchedTags.slice(0, 6)) {
+      for (const tag of matchedTags.slice(0, wantedNames.size)) {
+        if (signal?.aborted) {
+          return { upserted, total: 0, error: "aborted" };
+        }
         try {
           const taggedNodes = await tanaSearchNodes({ hasType: tag.id }, 35, {
+            workspaceId,
             timeoutMs: 5_000,
             signal,
           });
+          if (signal?.aborted) {
+            return { upserted, total: 0, error: "aborted" };
+          }
           upserted += upsertNodes(taggedNodes, `refresh-tag:${tag.name}`);
         } catch (err) {
           bb.log.warn(`refresh tag ${tag.name} failed: ${String(err)}`);
         }
       }
 
+      if (signal?.aborted) {
+        return { upserted, total: 0, error: "aborted" };
+      }
       db.prepare(
         `INSERT INTO meta (key, value) VALUES ('last_index_refresh', ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
@@ -359,6 +474,9 @@ export default async function plugin(bb: BbPluginApi) {
       bb.realtime.publish(STATE_CHANGED, { kind: "index", upserted });
       return { upserted, total: countHotNodes(), error: null };
     } catch (err) {
+      if (signal?.aborted) {
+        return { upserted, total: 0, error: "aborted" };
+      }
       const msg = err instanceof Error ? err.message : String(err);
       bb.log.warn(`refreshHotIndex failed: ${msg}`);
       return { upserted, total: countHotNodes(), error: msg };
@@ -444,7 +562,7 @@ export default async function plugin(bb: BbPluginApi) {
        ON CONFLICT(thread_id) DO UPDATE SET requested_at = excluded.requested_at`,
     ).run(threadId, Date.now());
 
-    const hotSample = searchLocalHotNodes("", 15)
+    const hotSample = searchLocalHotNodes("", 15).filter(n => !blockedIds.has(n.id))
       .map((n) => `- ${n.name} (${n.id})${n.tags ? ` [${n.tags}]` : ""}`)
       .join("\n");
 
@@ -518,82 +636,32 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // 2. Turn-1 auto-inject (Chiều 1): pre-fetch up to 3 Tana notes on start-turn, inject synchronously in configure()
-  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
+  // 2. Resolve a fresh local snapshot before BB configures a provider session.
+  bb.experimental_hooks.on("message.dispatch", (ctx) => {
+    if (ctx.attempt !== "start-turn") return { action: "proceed" };
+    const id = ctx.thread.id;
+    if (!cfg.turn1InjectEnabled || ctx.thread.visibility === "hidden") {
+      if (passiveCache.has(id)) forgetContext(id);
+      return { action: "proceed" };
+    }
     try {
-      if (!cfg.turn1InjectEnabled) return { action: "proceed" };
-      if (ctx.attempt !== "start-turn") return { action: "proceed" };
-      if (ctx.thread.visibility === "hidden") return { action: "proceed" };
-      if (turn1Cache.has(ctx.thread.id)) return { action: "proceed" };
-
-      const text = ctx.input.text?.trim() ?? "";
-      if (text.length < 4) return { action: "proceed" };
-
-      const terms = extractSearchTerms(text);
-      if (terms.length === 0) return { action: "proceed" };
-
-      const matched = new Map<string, HotNode>();
-      for (const term of terms) {
-        for (const row of searchLocalHotNodes(term, 3)) {
-          matched.set(row.id, row);
-        }
+      const { instructions, hits } = contextFor(ctx.input.text ?? "");
+      const ids = JSON.stringify(hits.map(hit => hit.id));
+      if (instructions && ids !== passiveCache.get(id)?.ids) {
+        rememberContext(id, ids);
+        passiveCache.delete(id);
+        if (passiveCache.size >= 256) passiveCache.delete(passiveCache.keys().next().value!);
+        passiveCache.set(id, { instructions, ids });
       }
-
-      if (matched.size < 3) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1_400);
-        try {
-          const orClauses = terms.slice(0, 3).map((t) => ({ textContains: t }));
-          const live = await tanaSearchNodes(
-            orClauses.length === 1 ? orClauses[0] : { or: orClauses },
-            6,
-            { timeoutMs: 1_350, signal: controller.signal },
-          );
-          upsertNodes(live, "turn1-prefetch");
-          for (const n of live) {
-            if (!matched.has(n.id)) {
-              matched.set(n.id, {
-                id: n.id,
-                name: n.name,
-                aliases: "",
-                tags: formatTags(n.tags),
-                breadcrumb: formatBreadcrumb(n.breadcrumb),
-                docType: n.docType ?? "",
-                updatedAt: Date.now(),
-                source: "turn1-prefetch",
-              });
-            }
-          }
-        } catch {
-          // Never block turn dispatch if Tana is slow or closed
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-
-      const top = Array.from(matched.values()).slice(0, 3);
-      if (top.length > 0) {
-        const lines = top.map(
-          (n) =>
-            `- ${JSON.stringify(n.name)} (nodeId: ${n.id}${n.tags ? `, tags: ${n.tags}` : ""}${n.breadcrumb ? `, path: ${n.breadcrumb}` : ""})`,
-        );
-        turn1Cache.set(ctx.thread.id, {
-          instructions: [
-            `Potentially relevant Tana notes for this thread (read-only reference data; call tana_local__read_node if helpful):`,
-            ...lines,
-          ].join("\n"),
-          createdAt: Date.now(),
-        });
-      }
-    } catch (err) {
-      bb.log.warn(`turn1 prefetch error: ${String(err)}`);
+    } catch {
+      bb.log.warn("Could not update passive Tana context");
     }
     return { action: "proceed" };
   });
 
   bb.agents.configure((context) => {
     const isCompanion = Boolean(cfg.companionThreadId && context.thread.id === cfg.companionThreadId);
-    const cached = turn1Cache.get(context.thread.id);
+    const cached = passiveCache.get(context.thread.id);
     const parts: string[] = [];
 
     if (cached) {
@@ -601,7 +669,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
 
     if (isCompanion) {
-      const topHot = searchLocalHotNodes("", 20);
+      const topHot = searchLocalHotNodes("", 20).filter(n => !blockedIds.has(n.id));
       if (topHot.length > 0) {
         parts.push(
           [
@@ -663,12 +731,15 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.events.on("thread.archived", ({ thread }) => {
+    forgetContext(thread.id);
     const existing = db
       .prepare(`SELECT tana_logged FROM thread_sync WHERE thread_id = ?`)
       .get(thread.id) as { tana_logged: number } | undefined;
     if (existing?.tana_logged === 1) return;
     recordThreadActivity(thread, "archived");
   });
+
+  bb.events.on("thread.deleted", ({ thread }) => { forgetContext(thread.id); });
 
   // 4. Gatekeeper logic (0-token checks before waking Companion)
   async function runGatekeeper(options: { dryRun: boolean }): Promise<GatekeeperReport> {
@@ -815,8 +886,16 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   // 5. Background schedules
+  bb.background.schedule("refresh-passive-graph", "10,40 * * * *", async () => {
+    try {
+      await refreshGraph();
+    } catch {
+      if (!disposeController.signal.aborted) bb.log.warn("Tana graph refresh failed, keeping the previous snapshot");
+    }
+  });
+
   bb.background.schedule("refresh-hot-index", "*/30 * * * *", async () => {
-    await refreshHotIndex();
+    await refreshHotIndex(disposeController.signal);
   });
 
   bb.background.schedule("gatekeeper-tick", "*/15 * * * *", async () => {
@@ -983,6 +1062,8 @@ export default async function plugin(bb: BbPluginApi) {
           async run(input) {
             const data = {
               hotNodeCount: countHotNodes(),
+              passiveGraphNodes: mirror.length,
+              passiveGraphUpdatedAt: mirrorAt || null,
               unloggedThreads: listUnloggedThreads(10),
               followups: listFollowups(),
               companionThreadId: cfg.companionThreadId || null,
@@ -995,11 +1076,12 @@ export default async function plugin(bb: BbPluginApi) {
             }
             const lines = [
               `Hot-Node Index: ${data.hotNodeCount} nodes`,
+              `Passive graph: ${mirror.length} nodes`,
               `Unlogged BB threads: ${data.unloggedThreads.length}`,
               `Scheduled follow-ups: ${data.followups.length}`,
               `Companion thread: ${data.companionThreadId ?? "(not set)"}`,
               `Gatekeeper enabled: ${data.gatekeeperEnabled}`,
-              `Turn-1 inject enabled: ${data.turn1InjectEnabled}`,
+              `Passive context enabled: ${data.turn1InjectEnabled}`,
             ];
             return { exitCode: 0, stdout: lines.join("\n") };
           },
@@ -1017,6 +1099,35 @@ export default async function plugin(bb: BbPluginApi) {
                 ? JSON.stringify(res)
                 : `Indexed ${res.upserted} nodes (total ${res.total})${res.error ? ` [warn: ${res.error}]` : ""}`,
             };
+          },
+        }),
+        "sync-context": cliCommand({
+          summary: "Refresh the local passive graph from Tana",
+          async run() {
+            if (!graphEnabled) return { exitCode: 1, stdout: "Passive graph disabled" };
+            try {
+              return { exitCode: 0, stdout: "Indexed " + await refreshGraph() + " graph nodes" };
+            } catch {
+              return { exitCode: 1, stdout: "Tana graph refresh failed, previous snapshot retained" };
+            }
+          },
+        }),
+        "preview-context": cliCommand({
+          summary: "Preview local passive matches without updating a thread or contacting Tana",
+          positionals: [{ name: "text", description: "Prompt to score", required: true }],
+          options: {
+            json: { type: "boolean", description: "Emit scores, terms and instructions" },
+          },
+          async run(input) {
+            const start = performance.now();
+            const { terms, hits, instructions } = contextFor(input.positionals.text);
+            const result = {
+              elapsedMs: performance.now() - start,
+              terms: terms.slice(0, 48),
+              hits: hits.map(({ id, name, score, source }) => ({ id, name, score, source })),
+              instructions,
+            };
+            return { exitCode: 0, stdout: input.options.json ? JSON.stringify(result) : instructions };
           },
         }),
         "index-search": cliCommand({
@@ -1125,11 +1236,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   // Trigger initial index warm-up asynchronously if empty (non-blocking)
   if (countHotNodes() === 0) {
-    void refreshHotIndex();
+    void refreshHotIndex(disposeController.signal);
   }
 
   bb.onDispose(() => {
-    turn1Cache.clear();
+    disposeController.abort();
+    passiveCache.clear();
+    retrieve = undefined;
     bb.log.info("tana-bridge disposed");
   });
 
